@@ -1093,7 +1093,6 @@ impl PalettedContainer {
                     identity: Identity::default(),
                     palette: Palette::List(palette),
                     saved_nbt: OnceLock::new(),
-                    saved_nbt: OnceLock::new(),
                     packed_once: Seen::default(),
                 }
             }
@@ -1621,6 +1620,7 @@ impl PalettedContainer {
                 strategy,
                 bits: out_bits,
                 words: Vec::new(),
+                packed: None,
                 identity: Identity::default(),
                 palette: Palette::Global,
                 saved_nbt: OnceLock::new(),
@@ -1663,6 +1663,7 @@ impl PalettedContainer {
             strategy,
             bits: out_bits,
             words,
+            packed: None,
             identity: Identity::default(),
             palette: Palette::Global,
             saved_nbt: OnceLock::new(),
