@@ -26,16 +26,18 @@ if [ -n "${HORIZON_TEST_RUSTC_WRAPPER:-}" ]; then
   command=("$HORIZON_TEST_RUSTC_WRAPPER" "$@")
 fi
 if $test_unit && { [ "$crate_name" = horizon_client ] || [ "$crate_name" = horizon_client_lib ]; }; then
-  # Keep the lock in this shell, not in compiler/cache daemon descendants: the compiler runs with fd 9
-  # closed, so a background grandchild cannot inherit it and hold the lock after the compiler exits
-  # (flock -o on util-linux; BusyBox flock has no -o, and vanilla-data.sh locks this way).
-  exec 9>>"${RUNNER_TEMP:?}/horizon-lib-test-compile.lock"
-  flock -x 9
+  # Keep the lock in this shell, not in compiler/cache daemon descendants: the compiler runs with the
+  # lock descriptor closed, so a background grandchild cannot inherit it and hold the lock after the
+  # compiler exits (flock -o on util-linux; BusyBox flock has no -o, and vanilla-data.sh locks this way).
+  # The descriptor is allocated (`{lock_fd}`) rather than a fixed fd 9, so nothing Cargo handed this
+  # wrapper (a jobserver pipe, say) is overwritten.
+  exec {lock_fd}>>"${RUNNER_TEMP:?}/horizon-lib-test-compile.lock"
+  flock -x "$lock_fd"
   set +e
-  "${command[@]}" 9>&-
+  "${command[@]}" {lock_fd}>&-
   status=$?
   set -e
-  exec 9>&-
+  exec {lock_fd}>&-
   exit "$status"
 fi
 exec "${command[@]}"
