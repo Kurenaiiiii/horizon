@@ -2976,6 +2976,7 @@ mod tests {
             r#"{"minecraft:use_remainder":5}"#,
             r#"{"minecraft:container":[5]}"#,
             r#"{"minecraft:container":[[1]]}"#,
+            r#"{"minecraft:container":[{slot:5,item:{id:"stick",count:0}}]}"#,
         ] {
             apply_components_and_validate(&mut stack, &patch(invalid), &items);
             assert_eq!(
