@@ -2866,23 +2866,31 @@ impl<R: RandomSource> LootContext<'_, R> {
     /// fails the sequence, an empty entry expands successfully and emits
     /// nothing, and produced stacks split at their max size
     /// (`LootTable.createStackSplitter`). Returns whether the entry
-    /// expanded. `dynamic` and `slots` entries produce nothing here.
+    /// expanded, or an error when a modifier or nested roll aborts.
+    /// `dynamic` and `slots` entries produce nothing here.
     /// This walks entries itself rather than reusing the pool `expand`
     /// above, whose expanded tag instead contributes one weighted
     /// candidate per member for a pool pick.
-    fn contents_entry(&self, e: &Value, random: &mut R, out: &mut Vec<ItemStack>) -> bool {
+    fn contents_entry(
+        &self,
+        e: &Value,
+        random: &mut R,
+        out: &mut Vec<ItemStack>,
+    ) -> Result<bool, ()> {
         if !self.conditions(e, random) {
-            return false;
+            return Ok(false);
         }
         match e["type"].as_str().unwrap_or("") {
             "minecraft:item" => {
                 let Some(name) = e["name"].as_str().filter(|s| !s.is_empty()) else {
-                    return false;
+                    return Ok(false);
                 };
                 let mut stack = ItemStack::new(name, 1);
-                self.modifiers(&e["modifier"], &mut stack, random);
+                if self.modifiers(&e["modifier"], &mut stack, random) {
+                    return Err(());
+                }
                 split_stack(self.items, stack, out);
-                true
+                Ok(true)
             }
             "minecraft:tag" => {
                 let items = self.tag_items(&e["items"]);
@@ -2892,44 +2900,51 @@ impl<R: RandomSource> LootContext<'_, R> {
                 // draw is taken (pinned by loot_empty_positions), except an
                 // expanded empty tag, which expands to nothing.
                 if e["expand"].as_bool() == Some(true) && items.is_empty() {
-                    return false;
+                    return Ok(false);
                 }
                 for item in &items {
                     let mut stack = ItemStack::new(item, 1);
-                    self.modifiers(&e["modifier"], &mut stack, random);
+                    if self.modifiers(&e["modifier"], &mut stack, random) {
+                        return Err(());
+                    }
                     split_stack(self.items, stack, out);
                 }
-                true
+                Ok(true)
             }
             "minecraft:loot_table" => {
-                let mut produced = Vec::new();
-                self.nested(e, random, &mut produced);
-                for (stack, _) in produced {
+                let mut sink = |_random: &mut R, stack: ItemStack, _emitted: bool| {
                     split_stack(self.items, stack, out);
+                    false
+                };
+                if self.nested(e, random, &mut sink) {
+                    return Err(());
                 }
-                true
+                Ok(true)
             }
-            "minecraft:alternatives" => e["children"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|c| self.contents_entry(c, random, out)),
+            "minecraft:alternatives" => {
+                for c in e["children"].as_array().into_iter().flatten() {
+                    if self.contents_entry(c, random, out)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
             "minecraft:group" => {
                 for c in e["children"].as_array().into_iter().flatten() {
-                    self.contents_entry(c, random, out);
+                    self.contents_entry(c, random, out)?;
                 }
-                true
+                Ok(true)
             }
             "minecraft:sequence" => {
                 for c in e["children"].as_array().into_iter().flatten() {
-                    if !self.contents_entry(c, random, out) {
-                        return false;
+                    if !self.contents_entry(c, random, out)? {
+                        return Ok(false);
                     }
                 }
-                true
+                Ok(true)
             }
-            "minecraft:empty" => true,
-            _ => false,
+            "minecraft:empty" => Ok(true),
+            _ => Ok(false),
         }
     }
     /// Expand entries; returns whether an entry succeeded (for alternatives).
@@ -3576,7 +3591,9 @@ impl<R: RandomSource> LootContext<'_, R> {
                     {
                         let mut contents: Vec<ItemStack> = Vec::new();
                         for entry in f["entries"].as_array().into_iter().flatten() {
-                            self.contents_entry(entry, random, &mut contents);
+                            if self.contents_entry(entry, random, &mut contents).is_err() {
+                                return true;
+                            }
                         }
                         contents.retain(|s| s.count > 0 && &*s.item != "minecraft:air");
                         match component.as_str() {
@@ -6818,6 +6835,55 @@ mod tests {
         assert_eq!(container[0].1.count, 9);
         assert_eq!(container[1].0, 1);
         assert_eq!(&*container[1].1.item, "minecraft:apple");
+    }
+
+    #[test]
+    fn nested_set_contents_emits_in_order_and_propagates_a_roll_abort() {
+        let items = Items::for_tests(HashMap::new());
+        let props = horizon_world::chunk::BlockProperties::new();
+        let nested_roll = json!({"rolls":1,"entries":[
+            {"type":"minecraft:item","name":"minecraft:diamond"}
+        ]});
+        let overflowing_roll = json!({"rolls":1,"entries":[
+            {"type":"minecraft:item","name":"minecraft:apple","weight":2147483647},
+            {"type":"minecraft:item","name":"minecraft:stick","weight":2147483647}
+        ]});
+        let table = |nested_pools: Vec<Value>| {
+            json!({"pools":[
+                {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:bone"}]},
+                {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:shulker_box",
+                    "modifier":{"type":"minecraft:set_contents","component":"minecraft:container",
+                        "entries":[{"type":"minecraft:sequence","children":[
+                            {"type":"minecraft:loot_table","value":{"pools":nested_pools},
+                                "modifier":{"type":"minecraft:set_count","count":3}},
+                            {"type":"minecraft:item","name":"minecraft:apple",
+                                "modifier":{"type":"minecraft:set_count","count":{"type":"minecraft:uniform","min":1,"max":4}}}
+                        ]}]}
+                }]}
+            ]})
+        };
+        let context = ctx(&items, None, &props, "");
+        let drops = context.evaluate(&table(vec![nested_roll.clone()]), &mut LegacyRandom::new(1));
+        let contents = &drops[1].data().expect("nested contents").container;
+        assert_eq!(contents.len(), 2);
+        assert_eq!(
+            (contents[0].0, &*contents[0].1.item, contents[0].1.count),
+            (0, "minecraft:diamond", 3)
+        );
+        assert_eq!(
+            (contents[1].0, &*contents[1].1.item),
+            (1, "minecraft:apple")
+        );
+
+        let mut random = LegacyRandom::new(1);
+        let drops = context.evaluate(&table(vec![nested_roll, overflowing_roll]), &mut random);
+        assert_eq!(drops.len(), 1, "the throwing container must not be emitted");
+        assert_eq!(&*drops[0].item, "minecraft:bone");
+        assert_eq!(
+            random.next_long(),
+            LegacyRandom::new(1).next_long(),
+            "no later draws"
+        );
     }
 
     /// `ModifyContainerContentsFunction` parity: no contents, no work;
