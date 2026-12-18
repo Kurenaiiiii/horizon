@@ -2876,7 +2876,7 @@ impl<R: RandomSource> LootContext<'_, R> {
         e: &Value,
         random: &mut R,
         out: &mut Vec<ItemStack>,
-    ) -> Result<bool, ()> {
+    ) -> std::result::Result<bool, ()> {
         if !self.conditions(e, random) {
             return Ok(false);
         }
