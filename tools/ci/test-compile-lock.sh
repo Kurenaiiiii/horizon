@@ -29,15 +29,20 @@ if $test_unit && { [ "$crate_name" = horizon_client ] || [ "$crate_name" = horiz
   # Keep the lock in this shell, not in compiler/cache daemon descendants: the compiler runs with the
   # lock descriptor closed, so a background grandchild cannot inherit it and hold the lock after the
   # compiler exits (flock -o on util-linux; BusyBox flock has no -o, and vanilla-data.sh locks this way).
-  # The descriptor is allocated (`{lock_fd}`) rather than a fixed fd 9, so nothing Cargo handed this
-  # wrapper (a jobserver pipe, say) is overwritten.
-  exec {lock_fd}>>"${RUNNER_TEMP:?}/horizon-lib-test-compile.lock"
+  # The descriptor is found free at or above 9 rather than fixed at 9, so nothing Cargo handed this
+  # wrapper (a jobserver pipe, say) is overwritten; searched by hand because bash 3.2 (/bin/bash on
+  # macOS) has no `{lock_fd}` allocation syntax.
+  lock_file="${RUNNER_TEMP:?}/horizon-lib-test-compile.lock"
+  lock_fd=9
+  while (true >&"$lock_fd") 2>/dev/null; do lock_fd=$((lock_fd + 1)); done
+  printf -v quoted_lock_file '%q' "$lock_file"
+  eval "exec $lock_fd>>$quoted_lock_file"
   flock -x "$lock_fd"
   set +e
-  "${command[@]}" {lock_fd}>&-
+  (eval "exec $lock_fd>&-"; exec "${command[@]}")
   status=$?
   set -e
-  exec {lock_fd}>&-
+  eval "exec $lock_fd>&-"
   exit "$status"
 fi
 exec "${command[@]}"
